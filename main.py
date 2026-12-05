@@ -207,7 +207,7 @@ class ProductVectorStore:
         top_k: int = 4,
         only_in_stock: bool = False,
         category: Optional[str] = None,
-        score_threshold: float = 0.38,
+        score_threshold: float = 0.24,
     ) -> List[dict]:
         if not self.client or not self.embeddings:
             logger.warning("search_products called while ProductVectorStore is not initialized.")
@@ -227,28 +227,42 @@ class ProductVectorStore:
 
         query_filter = Filter(must=must_conditions) if must_conditions else None
 
+        # دریافت همه top_k بدون score_threshold تا امتیاز خام همه آیتم‌ها دیده شود
         if hasattr(self.client, "query_points"):
             response = self.client.query_points(
                 collection_name=self.collection_name,
                 query=query_vector,
                 query_filter=query_filter,
                 limit=top_k,
-                score_threshold=score_threshold,
             )
-            hits = response.points
+            raw_hits = response.points
         else:
-            hits = self.client.search(
+            raw_hits = self.client.search(
                 collection_name=self.collection_name,
                 query_vector=query_vector,
                 query_filter=query_filter,
                 limit=top_k,
-                score_threshold=score_threshold,
             )
 
-        for hit in hits:
-            logger.info("Hit: %s | score=%.4f", hit.payload.get("name"), hit.score)
+        # لاگ کردن امتیاز همه نتایج خام پیش از فیلتر آستانه
+        for idx, hit in enumerate(raw_hits, start=1):
+            name = (hit.payload or {}).get("name", "نامشخص")
+            score = getattr(hit, "score", 0.0)
+            logger.info(
+                "Raw search #%d | query='%s' | product='%s' | score=%.4f",
+                idx,
+                query,
+                name,
+                score,
+            )
 
-        return [hit.payload for hit in hits if hit.payload]
+        # اعمال آستانه در پایتون
+        filtered_hits = [
+            hit for hit in raw_hits if getattr(hit, "score", 0.0) >= score_threshold
+        ]
+
+        # اطمینان از اینکه اگر هیچ آیتمی بالای آستانه نبود ولی حداقل یک نتیجه نسبتاً منطقی داشتیم، دست خالی نمانیم (اختیاری)
+        return [hit.payload for hit in filtered_hits if hit.payload]
 
 
 vector_store = ProductVectorStore()
