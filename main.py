@@ -207,6 +207,7 @@ class ProductVectorStore:
         top_k: int = 4,
         only_in_stock: bool = False,
         category: Optional[str] = None,
+        score_threshold: float = 0.38,
     ) -> List[dict]:
         if not self.client or not self.embeddings:
             logger.warning("search_products called while ProductVectorStore is not initialized.")
@@ -232,6 +233,7 @@ class ProductVectorStore:
                 query=query_vector,
                 query_filter=query_filter,
                 limit=top_k,
+                score_threshold=score_threshold,
             )
             hits = response.points
         else:
@@ -240,7 +242,11 @@ class ProductVectorStore:
                 query_vector=query_vector,
                 query_filter=query_filter,
                 limit=top_k,
+                score_threshold=score_threshold,
             )
+
+        for hit in hits:
+            logger.info("Hit: %s | score=%.4f", hit.payload.get("name"), hit.score)
 
         return [hit.payload for hit in hits if hit.payload]
 
