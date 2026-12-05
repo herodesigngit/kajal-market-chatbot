@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import hashlib
 import logging
@@ -6,10 +7,11 @@ import traceback
 from contextlib import asynccontextmanager
 from typing import TypedDict, Annotated, List, Optional, Literal
 
+import httpx
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 
 from qdrant_client import QdrantClient
@@ -40,11 +42,49 @@ logger = logging.getLogger("kajal_market")
 
 
 # ==========================================
+# ابزارهای کمکی (ماسک شماره و لاگ غیرهمگام)
+# ==========================================
+PERSIAN_DIGITS_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def normalize_digits(text: str) -> str:
+    return text.translate(PERSIAN_DIGITS_MAP) if text else text
+
+
+def mask_phone_numbers(text: str) -> str:
+    if not text:
+        return text
+    normalized = normalize_digits(text)
+    pattern = re.compile(r"(?<!\d)(?:\+98|0098|0)?(9\d{2})[\s\-]?(\d{3})[\s\-]?(\d{3,4})(?!\d)")
+
+    def _replace(match: re.Match) -> str:
+        prefix_part = match.group(1)
+        last_part = match.group(3)
+        return f"0{prefix_part}***{last_part}"
+
+    return pattern.sub(_replace, normalized)
+
+
+async def send_chat_log_to_dotnet(payload: dict):
+    log_url = os.getenv("DOTNET_CHAT_LOG_URL")
+    if not log_url:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            await client.post(log_url, json=payload)
+    except Exception as e:
+        logger.warning("Failed sending chat log to .NET: %s", e)
+
+
+# ==========================================
 # 1. لایه سرویس (آماده اتصال به Web API دات‌نت)
 # ==========================================
 class KajalMarketService:
     @staticmethod
     def fetch_products(query: str = "") -> List[dict]:
+        """
+        در آینده این متد را به Endpoint واقعی کاتالوگ در بک‌اند .NET وصل کنید.
+        """
         sample_products = [
             {
                 "id": "p1",
@@ -94,6 +134,7 @@ class KajalMarketService:
 
     @staticmethod
     def get_order_details(order_id: str) -> Optional[dict]:
+        """اتصال به API پیگیری سفارش در .NET"""
         mock_orders_db = {
             "12345": {
                 "phone": "09123456789",
@@ -139,7 +180,11 @@ class ProductVectorStore:
             self._ensure_collection()
             logger.info("Qdrant client and collection initialized successfully.")
         except Exception as e:
-            logger.error("Failed initializing ProductVectorStore: %s\n%s", e, traceback.format_exc())
+            logger.error(
+                "Failed initializing ProductVectorStore: %s\n%s",
+                e,
+                traceback.format_exc(),
+            )
 
     def _ensure_collection(self):
         if not self.client:
@@ -171,12 +216,7 @@ class ProductVectorStore:
 
     @staticmethod
     def _build_product_text(p: dict) -> str:
-        return (
-            f"نام محصول: {p.get('name', '')} | "
-            f"دسته‌بندی: {p.get('category', '')} | "
-            f"قیمت: {p.get('price', '')} | "
-            f"وضعیت موجودی: {p.get('stock', '')}"
-        )
+        return f"{p.get('name', '')} - {p.get('category', '')}"
 
     def sync_products(self, products: List[dict]) -> int:
         if not products:
@@ -207,7 +247,7 @@ class ProductVectorStore:
         top_k: int = 4,
         only_in_stock: bool = False,
         category: Optional[str] = None,
-        score_threshold: float = 0.24,
+        score_threshold: float = 0.28,
     ) -> List[dict]:
         if not self.client or not self.embeddings:
             logger.warning("search_products called while ProductVectorStore is not initialized.")
@@ -273,9 +313,9 @@ class AgentState(TypedDict):
     user_query: str
     order_id: Optional[str]
     is_authenticated: bool
+    waiting_for_support: bool
     products: List[dict]
     quick_replies: List[str]
-    needs_human: Optional[bool]
 
 
 class RouteQuery(BaseModel):
@@ -284,13 +324,11 @@ class RouteQuery(BaseModel):
         "product_search",
         "faq",
         "consultation",
+        "support_handover",
         "general",
-        "technical_issue",
-        "human_handoff",
-        "order_help",
         "out_of_scope",
     ] = Field(
-        description="نیت کاربر. اگر سوال خارج از حیطه لوازم آشپزخانه، سفارشات، راهنمای خرید/ثبت سفارش یا مشکلات فنی سایت بود، out_of_scope را انتخاب کن."
+        description="نیت کاربر بر اساس آخرین پیام."
     )
 
 
@@ -299,34 +337,44 @@ structured_router = llm.with_structured_output(RouteQuery)
 
 
 def classify_intent(state: AgentState):
-    recent_messages = state["messages"][-3:]
-    last_message = state["messages"][-1].content
+    last_message = state["messages"][-1].content.strip()
+
+    # اگر کاربر در مرحله ارسال نام و شماره برای پشتیبانی انسانی است
+    if state.get("waiting_for_support"):
+        return {
+            "intent": "support_handover",
+            "user_query": last_message,
+            "products": [],
+            "quick_replies": [],
+        }
+
     system_prompt = """
-    تو روتر هوشمند فروشگاه لوازم خانگی کژال مارکت هستی. نیت کاربر را انتخاب کن:
-- order_status: پیگیری وضعیت سفارش ثبت‌شده یا ارسال شماره سفارش/شماره موبایل.
-- product_search: پرسیدن قیمت، موجودی یا مشخصات یک محصول خاص.
-- faq: سوال درباره شرایط ارسال، ضمانت، مرجوعی، ساعت کاری.
-- consultation: راهنمایی خرید، مقایسه محصولات یا پیشنهاد برای جهیزیه/آشپزخانه.
-- general: احوالپرسی.
-- technical_issue: گزارش خرابی سایت، باگ، خطا در ثبت سفارش، مشکل درگاه پرداخت یا باز نشدن صفحات/سبد خرید.
-- human_handoff: درخواست صحبت با کارشناس/اپراتور انسانی یا نارضایتی شدید که نیاز به پیگیری انسانی دارد.
-- order_help: سوال درباره نحوه ثبت سفارش، مراحل خرید یا نحوه استفاده از سایت بدون گزارش خرابی/باگ.
-- out_of_scope: هرگونه سوال خارج از حیطه لوازم آشپزخانه، محصولات کژال مارکت، سفارشات یا مشکلات سایت.
+    تو روتر هوشمند فروشگاه لوازم خانگی کژال مارکت هستی. فقط بر اساس پیام فعلی کاربر یکی از این نیت‌ها را انتخاب کن:
+    - order_status: پیگیری وضعیت سفارش ثبت‌شده، کد مرسوله یا ارسال شماره سفارش ۵ رقمی.
+    - product_search: جستجو یا پرسیدن قیمت، موجودی یا مشخصات یک محصول خاص.
+    - faq: سوال درباره نحوه ثبت سفارش، شرایط ارسال، مرجوعی، گارانتی، ساعت کاری یا گزارش خطا در سایت و درگاه پرداخت.
+    - consultation: راهنمایی خرید، مقایسه مدل‌ها یا پیشنهاد برای جهیزیه و آشپزخانه.
+    - support_handover: درخواست ارتباط با کارشناس، اپراتور یا پشتیبانی انسانی.
+    - general: سلام یا احوالپرسی ساده.
+    - out_of_scope: سوالات کاملاً نامرتبط با لوازم آشپزخانه و خرید از کژال مارکت.
     """
     result = structured_router.invoke(
-        [{"role": "system", "content": system_prompt}] + recent_messages
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": last_message},
+        ]
     )
     return {
         "intent": result.intent,
         "user_query": last_message,
         "products": [],
         "quick_replies": [],
-        "needs_human": result.intent in ["technical_issue", "human_handoff"],
     }
 
 
 def guardrail_node(state: AgentState):
     return {
+        "waiting_for_support": False,
         "messages": [
             AIMessage(
                 content="متاسفم! من دستیار هوشمند **کژال مارکت** هستم و فقط می‌توانم در زمینه لوازم آشپزخانه، راهنمایی خرید محصولات و پیگیری سفارشات فروشگاه به شما کمک کنم."
@@ -337,7 +385,7 @@ def guardrail_node(state: AgentState):
 
 
 def order_status_node(state: AgentState):
-    query = state["user_query"]
+    query = normalize_digits(state["user_query"])
     digits = "".join(filter(str.isdigit, query))
 
     if not state.get("is_authenticated"):
@@ -349,7 +397,7 @@ def order_status_node(state: AgentState):
                             content=f"سفارشی با شماره **{digits}** پیدا نشد. لطفاً شماره سفارش صحیح را وارد کنید."
                         )
                     ],
-                    "quick_replies": ["پیگیری سفارش دیگر", "تماس با پشتیبانی"],
+                    "quick_replies": ["پیگیری سفارش دیگر", "ارتباط با پشتیبانی انسانی"],
                 }
             return {
                 "order_id": digits,
@@ -386,7 +434,7 @@ def order_status_node(state: AgentState):
                     content="لطفاً برای پیگیری سفارش، ابتدا **شماره سفارش** ۵ رقمی خود را ارسال کنید."
                 )
             ],
-            "quick_replies": ["راهنمای پیگیری سفارش"],
+            "quick_replies": ["راهنمای ثبت سفارش", "ارتباط با پشتیبانی انسانی"],
         }
     else:
         order_info = KajalMarketService.get_order_details(state.get("order_id"))
@@ -401,8 +449,15 @@ def order_status_node(state: AgentState):
 
 
 def product_search_node(state: AgentState):
+    query = state["user_query"]
+    in_stock_keywords = ["موجود", "موجوده", "دارید", "دارین"]
+    only_in_stock = any(word in query for word in in_stock_keywords)
+
     matched = vector_store.search_products(
-        query=state["user_query"], top_k=4, only_in_stock=False
+        query=query,
+        top_k=4,
+        only_in_stock=only_in_stock,
+        score_threshold=0.28,
     )
     if matched:
         return {
@@ -421,19 +476,61 @@ def product_search_node(state: AgentState):
 
 
 def faq_node(state: AgentState):
+    q = state["user_query"]
+
+    # تشخیص مشکل درگاه پرداخت یا خطای ثبت سفارش
+    if any(k in q for k in ["درگاه", "پرداخت", "تراکنش", "خطا", "نتونستم", "مواجه شد"]):
+        return {
+            "messages": [
+                AIMessage(
+                    content=(
+                        "⚠️ **راهنمای رفع مشکل درگاه پرداخت و ثبت سفارش:**\n"
+                        "- در صورت روشن بودن فیلترشکن (VPN)، آن را خاموش کرده و دوباره تلاش کنید.\n"
+                        "- از مرورگر به‌روز (مثل Chrome یا Safari) استفاده کنید و کش صفحه را رفرش نمایید.\n"
+                        "- اگر مبلغی از حسابتان کسر شده و سفارش ثبت نشده، حداکثر تا ۷۲ ساعت به حساب شما برمی‌گردد.\n\n"
+                        "اگر همچنان خطا ادامه دارد، می‌توانید از دکمه زیر برای ثبت فوری سفارش توسط کارشناس استفاده کنید."
+                    )
+                )
+            ],
+            "quick_replies": ["👨‍💻 ارتباط با پشتیبانی انسانی", "🛒 راهنمای ثبت سفارش"],
+        }
+
+    if any(k in q for k in ["ثبت سفارش", "چطور سفارش", "نحوه خرید"]):
+        return {
+            "messages": [
+                AIMessage(
+                    content=(
+                        "🛒 **راهنمای ثبت سفارش در کژال مارکت:**\n"
+                        "1. محصول مورد نظر را انتخاب و به سبد خرید اضافه کنید.\n"
+                        "2. آدرس، مشخصات تحویل‌گیرنده و روش ارسال را وارد کنید.\n"
+                        "3. پس از تکمیل پرداخت، کد سفارش برای پیگیری وضعیت در اختیار شما قرار می‌گیرد."
+                    )
+                )
+            ],
+            "quick_replies": ["مشاهده محصولات", "👨‍💻 ارتباط با پشتیبانی انسانی"],
+        }
+
     return {
         "messages": [
             AIMessage(
-                content="ℹ️ **راهنمای کژال مارکت:**\n- **ارسال:** تهران با پیک و شهرستان با پست پیشتاز.\n- **مرجوعی:** تا ۷ روز ضمانت بازگشت کالا.\n- **پشتیبانی:** پاسخگویی در ساعات اداری."
+                content=(
+                    "ℹ️ **راهنمای کژال مارکت:**\n"
+                    "- **ارسال:** تهران با پیک و شهرستان با پست پیشتاز.\n"
+                    "- **مرجوعی:** تا ۷ روز ضمانت بازگشت کالا.\n"
+                    "- **پشتیبانی:** پاسخگویی در ساعات اداری."
+                )
             )
         ],
-        "quick_replies": ["پیگیری سفارش", "راهنمای خرید محصول"],
+        "quick_replies": ["پیگیری سفارش", "راهنمای خرید محصول", "👨‍💻 ارتباط با پشتیبانی انسانی"],
     }
 
 
 def consultation_node(state: AgentState):
     recommended = vector_store.search_products(
-        query=state["user_query"], top_k=3, only_in_stock=True
+        query=state["user_query"],
+        top_k=3,
+        only_in_stock=True,
+        score_threshold=0.28,
     )
     if not recommended:
         return {
@@ -443,7 +540,7 @@ def consultation_node(state: AgentState):
                 )
             ],
             "products": [],
-            "quick_replies": ["مشاهده سایر محصولات", "تماس با پشتیبانی"],
+            "quick_replies": ["مشاهده سایر محصولات", "👨‍💻 ارتباط با پشتیبانی انسانی"],
         }
 
     catalog_text = "\n".join(
@@ -468,8 +565,64 @@ def consultation_node(state: AgentState):
     }
 
 
+def support_handover_node(state: AgentState):
+    query = state["user_query"]
+    normalized = normalize_digits(query)
+
+    # مرحله اول: کاربر تازه درخواست پشتیبانی انسانی داده است
+    if not state.get("waiting_for_support"):
+        return {
+            "waiting_for_support": True,
+            "messages": [
+                AIMessage(
+                    content=(
+                        "👨‍💻 برای ارتباط با **کارشناس پشتیبانی کژال مارکت**، لطفاً **نام و شماره تماس** خود را در یک پیام ارسال کنید تا همکاران ما در سریع‌ترین زمان با شما تماس بگیرند."
+                    )
+                )
+            ],
+            "quick_replies": ["انصراف و بازگشت به منو"],
+        }
+
+    # اگر کاربر انصراف داد
+    if "انصراف" in query or "بازگشت" in query:
+        return {
+            "waiting_for_support": False,
+            "messages": [
+                AIMessage(content="درخواست ارتباط با پشتیبانی لغو شد. چطور می‌توانم کمکتان کنم؟")
+            ],
+            "quick_replies": ["مشاهده محصولات", "پیگیری سفارش", "شرایط ارسال"],
+        }
+
+    # مرحله دوم: کاربر نام و شماره تماس را فرستاده است
+    digits = "".join(filter(str.isdigit, normalized))
+    if len(digits) < 8:
+        return {
+            "waiting_for_support": True,
+            "messages": [
+                AIMessage(
+                    content="لطفاً برای ثبت درخواست تماس، **شماره موبایل یا تلفن معتبر** خود را هم همراه نام وارد کنید."
+                )
+            ],
+            "quick_replies": ["انصراف و بازگشت به منو"],
+        }
+
+    return {
+        "waiting_for_support": False,
+        "messages": [
+            AIMessage(
+                content=(
+                    f"✅ **درخواست شما ثبت شد!**\n"
+                    f"اطلاعات تماس شما برای واحد پشتیبانی **کژال مارکت** ارسال گردید و کارشناسان ما در کوتاه‌ترین زمان با شما تماس خواهند گرفت."
+                )
+            )
+        ],
+        "quick_replies": ["مشاهده محصولات پرفروش", "شرایط ارسال و مرجوعی"],
+    }
+
+
 def general_node(state: AgentState):
     return {
+        "waiting_for_support": False,
         "messages": [
             AIMessage(
                 content="سلام! به پشتیبانی هوشمند **کژال مارکت** خوش آمدید. چطور می‌توانم در خرید لوازم آشپزخانه یا پیگیری سفارشات کمکتان کنم؟"
@@ -479,68 +632,7 @@ def general_node(state: AgentState):
             "📦 پیگیری وضعیت سفارش",
             "💡 مشاوره خرید لوازم آشپزخانه",
             "🚚 شرایط ارسال و مرجوعی",
-        ],
-    }
-
-
-def technical_issue_node(state: AgentState):
-    logger.warning("Technical issue reported | query='%s'", state.get("user_query", ""))
-    return {
-        "messages": [
-            AIMessage(
-                content=(
-                    "🛠️ متاسفم که در ثبت سفارش یا استفاده از سایت با مشکل روبه‌رو شدید.\n"
-                    "گزارش مشکل فنی برای بررسی تیم پشتیبانی ثبت شد. برای رفع سریع‌تر، لطفاً در صورت امکان این موارد را بفرمایید:\n"
-                    "- در کدام مرحله (سبد خرید، تکمیل اطلاعات یا پرداخت) خطا داد؟\n"
-                    "- پیام خطا یا وضعیت اینترنت/مرورگر چطور بود؟\n\n"
-                    "در صورت نیاز به ثبت سفارش فوری یا پیگیری مستقیم، می‌توانید با پشتیبانی هماهنگ کنید."
-                )
-            )
-        ],
-        "quick_replies": [
             "👨‍💻 ارتباط با پشتیبانی انسانی",
-            "📦 پیگیری وضعیت سفارش",
-            "💡 مشاوره خرید لوازم آشپزخانه",
-        ],
-        "needs_human": True,
-    }
-
-
-def human_handoff_node(state: AgentState):
-    logger.info("Human handoff requested | query='%s'", state.get("user_query", ""))
-    return {
-        "messages": [
-            AIMessage(
-                content=(
-                    "👨‍💻 درخواست شما برای ارتباط با **کارشناس پشتیبانی کژال مارکت** ثبت شد.\n"
-                    "لطفاً نام و شماره تماس یا موضوع دقیق خود را بنویسید تا همکاران ما در سریع‌ترین زمان پیگیری کنند."
-                )
-            )
-        ],
-        "quick_replies": [
-            "📦 پیگیری وضعیت سفارش",
-            "🚚 شرایط ارسال و مرجوعی",
-        ],
-        "needs_human": True,
-    }
-
-
-def order_help_node(state: AgentState):
-    return {
-        "messages": [
-            AIMessage(
-                content=(
-                    "🛒 **راهنمای ثبت سفارش در کژال مارکت:**\n"
-                    "1. محصول مورد نظر را انتخاب و به سبد خرید اضافه کنید.\n"
-                    "2. آدرس، مشخصات تحویل‌گیرنده و روش ارسال را وارد کنید.\n"
-                    "3. پس از تکمیل پرداخت، کد سفارش برای پیگیری وضعیت در اختیار شما قرار می‌گیرد."
-                )
-            )
-        ],
-        "quick_replies": [
-            "📦 پیگیری وضعیت سفارش",
-            "💡 مشاوره خرید لوازم آشپزخانه",
-            "🛠️ گزارش مشکل در سایت",
         ],
     }
 
@@ -552,10 +644,8 @@ workflow.add_node("order_status", order_status_node)
 workflow.add_node("product_search", product_search_node)
 workflow.add_node("faq", faq_node)
 workflow.add_node("consultation", consultation_node)
+workflow.add_node("support_handover", support_handover_node)
 workflow.add_node("general", general_node)
-workflow.add_node("technical_issue", technical_issue_node)
-workflow.add_node("human_handoff", human_handoff_node)
-workflow.add_node("order_help", order_help_node)
 
 workflow.set_entry_point("router")
 workflow.add_conditional_edges(
@@ -566,10 +656,8 @@ workflow.add_conditional_edges(
         "product_search": "product_search",
         "faq": "faq",
         "consultation": "consultation",
+        "support_handover": "support_handover",
         "general": "general",
-        "technical_issue": "technical_issue",
-        "human_handoff": "human_handoff",
-        "order_help": "order_help",
         "out_of_scope": "guardrail",
     },
 )
@@ -579,10 +667,8 @@ for n in [
     "product_search",
     "faq",
     "consultation",
+    "support_handover",
     "general",
-    "technical_issue",
-    "human_handoff",
-    "order_help",
 ]:
     workflow.add_edge(n, END)
 
@@ -628,6 +714,15 @@ class ChatResponse(BaseModel):
     quick_replies: List[str] = []
 
 
+@app.get("/health")
+def health_check():
+    return {
+        "status": "ok",
+        "qdrant_ready": bool(vector_store.client),
+        "collection": vector_store.collection_name,
+    }
+
+
 @app.post("/api/v1/products/sync")
 def sync_catalog_endpoint():
     try:
@@ -640,19 +735,32 @@ def sync_catalog_endpoint():
 
 
 @app.post("/api/v1/chat", response_model=ChatResponse)
-async def chat_endpoint(req: ChatRequest):
+async def chat_endpoint(req: ChatRequest, background_tasks: BackgroundTasks):
     try:
         config = {"configurable": {"thread_id": req.session_id}}
-        result = langgraph_app.invoke(
+        result = await langgraph_app.ainvoke(
             {"messages": [HumanMessage(content=req.message)]},
             config=config,
         )
+        bot_reply = result["messages"][-1].content
+        detected_intent = result.get("intent", "unknown")
+
+        log_payload = {
+            "sessionId": req.session_id,
+            "intent": detected_intent,
+            "userMessage": mask_phone_numbers(req.message),
+            "botReply": bot_reply,
+        }
+        background_tasks.add_task(send_chat_log_to_dotnet, log_payload)
+
         return ChatResponse(
-            reply=result["messages"][-1].content,
-            intent=result.get("intent", "unknown"),
+            reply=bot_reply,
+            intent=detected_intent,
             products=result.get("products", []),
             quick_replies=result.get("quick_replies", []),
         )
     except Exception as e:
         logger.error("Error in /chat: %s\n%s", e, traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
+    
+    
