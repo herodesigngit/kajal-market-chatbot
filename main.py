@@ -227,7 +227,6 @@ class ProductVectorStore:
 
         query_filter = Filter(must=must_conditions) if must_conditions else None
 
-        # دریافت همه top_k بدون score_threshold تا امتیاز خام همه آیتم‌ها دیده شود
         if hasattr(self.client, "query_points"):
             response = self.client.query_points(
                 collection_name=self.collection_name,
@@ -244,7 +243,6 @@ class ProductVectorStore:
                 limit=top_k,
             )
 
-        # لاگ کردن امتیاز همه نتایج خام پیش از فیلتر آستانه
         for idx, hit in enumerate(raw_hits, start=1):
             name = (hit.payload or {}).get("name", "نامشخص")
             score = getattr(hit, "score", 0.0)
@@ -256,12 +254,10 @@ class ProductVectorStore:
                 score,
             )
 
-        # اعمال آستانه در پایتون
         filtered_hits = [
             hit for hit in raw_hits if getattr(hit, "score", 0.0) >= score_threshold
         ]
 
-        # اطمینان از اینکه اگر هیچ آیتمی بالای آستانه نبود ولی حداقل یک نتیجه نسبتاً منطقی داشتیم، دست خالی نمانیم (اختیاری)
         return [hit.payload for hit in filtered_hits if hit.payload]
 
 
@@ -279,6 +275,7 @@ class AgentState(TypedDict):
     is_authenticated: bool
     products: List[dict]
     quick_replies: List[str]
+    needs_human: Optional[bool]
 
 
 class RouteQuery(BaseModel):
@@ -288,9 +285,12 @@ class RouteQuery(BaseModel):
         "faq",
         "consultation",
         "general",
+        "technical_issue",
+        "human_handoff",
+        "order_help",
         "out_of_scope",
     ] = Field(
-        description="نیت کاربر. اگر سوال خارج از حیطه لوازم آشپزخانه یا سفارشات بود، out_of_scope را انتخاب کن."
+        description="نیت کاربر. اگر سوال خارج از حیطه لوازم آشپزخانه، سفارشات، راهنمای خرید/ثبت سفارش یا مشکلات فنی سایت بود، out_of_scope را انتخاب کن."
     )
 
 
@@ -303,12 +303,15 @@ def classify_intent(state: AgentState):
     last_message = state["messages"][-1].content
     system_prompt = """
     تو روتر هوشمند فروشگاه لوازم خانگی کژال مارکت هستی. نیت کاربر را انتخاب کن:
-- order_status: پیگیری سفارش یا ارسال شماره سفارش/شماره موبایل.
+- order_status: پیگیری وضعیت سفارش ثبت‌شده یا ارسال شماره سفارش/شماره موبایل.
 - product_search: پرسیدن قیمت، موجودی یا مشخصات یک محصول خاص.
 - faq: سوال درباره شرایط ارسال، ضمانت، مرجوعی، ساعت کاری.
 - consultation: راهنمایی خرید، مقایسه محصولات یا پیشنهاد برای جهیزیه/آشپزخانه.
 - general: احوالپرسی.
-- out_of_scope: هرگونه سوال خارج از حیطه لوازم آشپزخانه، محصولات کژال مارکت یا پیگیری سفارشات.
+- technical_issue: گزارش خرابی سایت، باگ، خطا در ثبت سفارش، مشکل درگاه پرداخت یا باز نشدن صفحات/سبد خرید.
+- human_handoff: درخواست صحبت با کارشناس/اپراتور انسانی یا نارضایتی شدید که نیاز به پیگیری انسانی دارد.
+- order_help: سوال درباره نحوه ثبت سفارش، مراحل خرید یا نحوه استفاده از سایت بدون گزارش خرابی/باگ.
+- out_of_scope: هرگونه سوال خارج از حیطه لوازم آشپزخانه، محصولات کژال مارکت، سفارشات یا مشکلات سایت.
     """
     result = structured_router.invoke(
         [{"role": "system", "content": system_prompt}] + recent_messages
@@ -318,6 +321,7 @@ def classify_intent(state: AgentState):
         "user_query": last_message,
         "products": [],
         "quick_replies": [],
+        "needs_human": result.intent in ["technical_issue", "human_handoff"],
     }
 
 
@@ -479,6 +483,68 @@ def general_node(state: AgentState):
     }
 
 
+def technical_issue_node(state: AgentState):
+    logger.warning("Technical issue reported | query='%s'", state.get("user_query", ""))
+    return {
+        "messages": [
+            AIMessage(
+                content=(
+                    "🛠️ متاسفم که در ثبت سفارش یا استفاده از سایت با مشکل روبه‌رو شدید.\n"
+                    "گزارش مشکل فنی برای بررسی تیم پشتیبانی ثبت شد. برای رفع سریع‌تر، لطفاً در صورت امکان این موارد را بفرمایید:\n"
+                    "- در کدام مرحله (سبد خرید، تکمیل اطلاعات یا پرداخت) خطا داد؟\n"
+                    "- پیام خطا یا وضعیت اینترنت/مرورگر چطور بود؟\n\n"
+                    "در صورت نیاز به ثبت سفارش فوری یا پیگیری مستقیم، می‌توانید با پشتیبانی هماهنگ کنید."
+                )
+            )
+        ],
+        "quick_replies": [
+            "👨‍💻 ارتباط با پشتیبانی انسانی",
+            "📦 پیگیری وضعیت سفارش",
+            "💡 مشاوره خرید لوازم آشپزخانه",
+        ],
+        "needs_human": True,
+    }
+
+
+def human_handoff_node(state: AgentState):
+    logger.info("Human handoff requested | query='%s'", state.get("user_query", ""))
+    return {
+        "messages": [
+            AIMessage(
+                content=(
+                    "👨‍💻 درخواست شما برای ارتباط با **کارشناس پشتیبانی کژال مارکت** ثبت شد.\n"
+                    "لطفاً نام و شماره تماس یا موضوع دقیق خود را بنویسید تا همکاران ما در سریع‌ترین زمان پیگیری کنند."
+                )
+            )
+        ],
+        "quick_replies": [
+            "📦 پیگیری وضعیت سفارش",
+            "🚚 شرایط ارسال و مرجوعی",
+        ],
+        "needs_human": True,
+    }
+
+
+def order_help_node(state: AgentState):
+    return {
+        "messages": [
+            AIMessage(
+                content=(
+                    "🛒 **راهنمای ثبت سفارش در کژال مارکت:**\n"
+                    "1. محصول مورد نظر را انتخاب و به سبد خرید اضافه کنید.\n"
+                    "2. آدرس، مشخصات تحویل‌گیرنده و روش ارسال را وارد کنید.\n"
+                    "3. پس از تکمیل پرداخت، کد سفارش برای پیگیری وضعیت در اختیار شما قرار می‌گیرد."
+                )
+            )
+        ],
+        "quick_replies": [
+            "📦 پیگیری وضعیت سفارش",
+            "💡 مشاوره خرید لوازم آشپزخانه",
+            "🛠️ گزارش مشکل در سایت",
+        ],
+    }
+
+
 workflow = StateGraph(AgentState)
 workflow.add_node("router", classify_intent)
 workflow.add_node("guardrail", guardrail_node)
@@ -487,6 +553,9 @@ workflow.add_node("product_search", product_search_node)
 workflow.add_node("faq", faq_node)
 workflow.add_node("consultation", consultation_node)
 workflow.add_node("general", general_node)
+workflow.add_node("technical_issue", technical_issue_node)
+workflow.add_node("human_handoff", human_handoff_node)
+workflow.add_node("order_help", order_help_node)
 
 workflow.set_entry_point("router")
 workflow.add_conditional_edges(
@@ -498,6 +567,9 @@ workflow.add_conditional_edges(
         "faq": "faq",
         "consultation": "consultation",
         "general": "general",
+        "technical_issue": "technical_issue",
+        "human_handoff": "human_handoff",
+        "order_help": "order_help",
         "out_of_scope": "guardrail",
     },
 )
@@ -508,6 +580,9 @@ for n in [
     "faq",
     "consultation",
     "general",
+    "technical_issue",
+    "human_handoff",
+    "order_help",
 ]:
     workflow.add_edge(n, END)
 
